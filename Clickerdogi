@@ -1,0 +1,485 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate project
+        run: |
+          mkdir -p DogBot
+          cd DogBot
+          mkdir -p "$(dirname "app/build.gradle.kts")"
+          cat > "app/build.gradle.kts" <<'EOF_DOGBOT'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.dogbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.dogbot"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_DOGBOT
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > "app/src/main/AndroidManifest.xml" <<'EOF_DOGBOT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".DogService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_DOGBOT
+          mkdir -p "$(dirname "app/src/main/java/com/example/dogbot/BoardReader.kt")"
+          cat > "app/src/main/java/com/example/dogbot/BoardReader.kt" <<'EOF_DOGBOT'
+          package com.example.dogbot
+
+          class Board(
+              val n: Int,
+              val regions: Array<IntArray>,
+              val fixed: Map<Int, Int>,
+              val cx: Array<IntArray>,
+              val cy: Array<IntArray>
+          ) {
+              fun signature(): String = regions.joinToString("|") { row -> row.joinToString(",") }
+          }
+
+          object BoardReader {
+              private const val SAT = 35          // насколько "цветной" пиксель считается плиткой
+              private const val COLOR_DIST = 30   // порог различия цветов областей
+
+              fun read(px: IntArray, w: Int, h: Int): Board? {
+                  val rowProf = IntArray(h)
+                  for (y in 0 until h) {
+                      var c = 0
+                      val o = y * w
+                      for (x in 0 until w) if (sat(px[o + x]) > SAT) c++
+                      rowProf[y] = c
+                  }
+                  val maxRow = rowProf.max()
+                  if (maxRow < 50) return null
+                  val ry = pickCells(runs(rowProf, maxRow / 2))
+                  if (ry.size < 4) return null
+
+                  val y0 = ry.first()[0]
+                  val y1 = ry.last()[1]
+                  val colProf = IntArray(w)
+                  for (y in y0..y1) {
+                      val o = y * w
+                      for (x in 0 until w) if (sat(px[o + x]) > SAT) colProf[x]++
+                  }
+                  val maxCol = colProf.max()
+                  val rx = pickCells(runs(colProf, maxCol / 2))
+                  val n = ry.size
+                  if (rx.size != n) return null
+
+                  val palette = ArrayList<IntArray>()
+                  val regions = Array(n) { IntArray(n) }
+                  val cx = Array(n) { IntArray(n) }
+                  val cy = Array(n) { IntArray(n) }
+                  val fixed = HashMap<Int, Int>()
+
+                  for (r in 0 until n) {
+                      for (c in 0 until n) {
+                          val ya = ry[r][0]
+                          val yb = ry[r][1]
+                          val xa = rx[c][0]
+                          val xb = rx[c][1]
+                          val hh = yb - ya
+                          val ww = xb - xa
+                          val col = dominant(
+                              px, w,
+                              xa + (0.05 * ww).toInt(), ya + (0.05 * hh).toInt(),
+                              xb - (0.05 * ww).toInt(), yb - (0.05 * hh).toInt()
+                          )
+                          val mx = (xa + xb) / 2
+                          val my = (ya + yb) / 2
+                          val rad = (0.1 * hh).toInt().coerceAtLeast(2)
+                          val center = meanPatch(px, w, mx, my, rad)
+                          if (maxDiff(center, col) > 60) fixed[r] = c // в центре не цвет плитки -> там собака
+
+                          var idx = -1
+                          for (i in palette.indices) {
+                              if (maxDiff(palette[i], col) < COLOR_DIST) {
+                                  idx = i
+                                  break
+                              }
+                          }
+                          if (idx == -1) {
+                              palette.add(col)
+                              idx = palette.size - 1
+                          }
+                          regions[r][c] = idx
+                          cx[r][c] = mx
+                          cy[r][c] = my
+                      }
+                  }
+                  if (palette.size != n) return null
+                  return Board(n, regions, fixed, cx, cy)
+              }
+
+              private fun sat(p: Int): Int {
+                  val r = (p shr 16) and 255
+                  val g = (p shr 8) and 255
+                  val b = p and 255
+                  return maxOf(r, g, b) - minOf(r, g, b)
+              }
+
+              /** Непрерывные участки профиля выше порога (начало, конец). */
+              private fun runs(profile: IntArray, thr: Int, minLen: Int = 15): List<IntArray> {
+                  val res = ArrayList<IntArray>()
+                  var start = -1
+                  for (i in profile.indices) {
+                      if (profile[i] > thr) {
+                          if (start == -1) start = i
+                      } else if (start != -1) {
+                          if (i - start >= minLen) res.add(intArrayOf(start, i - 1))
+                          start = -1
+                      }
+                  }
+                  if (start != -1 && profile.size - start >= minLen) res.add(intArrayOf(start, profile.size - 1))
+                  return res
+              }
+
+              /** Оставляем самую большую группу участков одинакового размера (клетки поля), отсекая рекламу и иконки. */
+              private fun pickCells(rs: List<IntArray>): List<IntArray> {
+                  var best: List<IntArray> = emptyList()
+                  for (a in rs) {
+                      val len = a[1] - a[0]
+                      val group = rs.filter { Math.abs((it[1] - it[0]) - len) <= len * 0.08 }
+                      if (group.size > best.size) best = group
+                  }
+                  return best
+              }
+
+              /** Самый частый цвет в прямоугольнике (собака занимает меньшую часть клетки). */
+              private fun dominant(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int): IntArray {
+                  val cnt = IntArray(4096)
+                  val sr = LongArray(4096)
+                  val sg = LongArray(4096)
+                  val sb = LongArray(4096)
+                  for (y in y0..y1) {
+                      val o = y * w
+                      for (x in x0..x1) {
+                          val p = px[o + x]
+                          val r = (p shr 16) and 255
+                          val g = (p shr 8) and 255
+                          val b = p and 255
+                          val k = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
+                          cnt[k]++
+                          sr[k] += r.toLong()
+                          sg[k] += g.toLong()
+                          sb[k] += b.toLong()
+                      }
+                  }
+                  var best = 0
+                  for (k in 1 until 4096) if (cnt[k] > cnt[best]) best = k
+                  val c = cnt[best].coerceAtLeast(1)
+                  return intArrayOf((sr[best] / c).toInt(), (sg[best] / c).toInt(), (sb[best] / c).toInt())
+              }
+
+              private fun meanPatch(px: IntArray, w: Int, cx: Int, cy: Int, rad: Int): IntArray {
+                  var sr = 0L
+                  var sg = 0L
+                  var sb = 0L
+                  var n = 0
+                  for (y in (cy - rad)..(cy + rad)) {
+                      for (x in (cx - rad)..(cx + rad)) {
+                          val p = px[y * w + x]
+                          sr += (p shr 16) and 255
+                          sg += (p shr 8) and 255
+                          sb += p and 255
+                          n++
+                      }
+                  }
+                  return intArrayOf((sr / n).toInt(), (sg / n).toInt(), (sb / n).toInt())
+              }
+
+              private fun maxDiff(a: IntArray, b: IntArray): Int =
+                  maxOf(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]))
+          }
+          EOF_DOGBOT
+          mkdir -p "$(dirname "app/src/main/java/com/example/dogbot/DogService.kt")"
+          cat > "app/src/main/java/com/example/dogbot/DogService.kt" <<'EOF_DOGBOT'
+          package com.example.dogbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import java.util.concurrent.Executors
+
+          class DogService : AccessibilityService() {
+
+              private class Plan(val sig: String, val points: List<Pair<Float, Float>>?, val msg: String)
+
+              private val main = Handler(Looper.getMainLooper())
+              private val bg = Executors.newSingleThreadExecutor()
+              private var wm: WindowManager? = null
+              private var btn: Button? = null
+              private var running = false
+              private var gen = 0
+              private var lastSig: String? = null
+              private var lastPlayAt = 0L
+
+              // Паузы (мс): подстрой, если игра не успевает реагировать на тапы
+              private val gapBetweenTaps = 150L
+              private val gapBetweenCells = 150L
+              private val pauseAfterLevel = 2500L
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  showButton()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  running = false
+                  gen++
+                  hideButton()
+                  super.onDestroy()
+              }
+
+              // ---------- кнопка Старт/Стоп поверх игры ----------
+
+              private fun showButton() {
+                  val w = getSystemService(WINDOW_SERVICE) as WindowManager
+                  wm = w
+                  val b = Button(this).apply {
+                      text = "▶ Старт"
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(0xCC444444.toInt())
+                      textSize = 13f
+                      setOnClickListener { toggle() }
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                  lp.y = (resources.displayMetrics.heightPixels * 0.17).toInt()
+                  w.addView(b, lp)
+                  btn = b
+              }
+
+              private fun hideButton() {
+                  try {
+                      btn?.let { wm?.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  btn = null
+              }
+
+              private fun setStatus(msg: String) {
+                  btn?.text = if (running) {
+                      if (msg.isEmpty()) "■ Стоп" else "■ Стоп · $msg"
+                  } else {
+                      "▶ Старт"
+                  }
+              }
+
+              private fun toggle() {
+                  running = !running
+                  gen++
+                  if (running) {
+                      lastSig = null
+                      setStatus("работаю")
+                      step(gen)
+                  } else {
+                      setStatus("")
+                  }
+              }
+
+              // ---------- основной цикл: скриншот -> решение -> тапы ----------
+
+              private fun step(g: Int) {
+                  if (!running || g != gen) return
+                  takeScreenshot(
+                      Display.DEFAULT_DISPLAY,
+                      bg,
+                      object : AccessibilityService.TakeScreenshotCallback {
+                          override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                              val plan = try {
+                                  analyze(result)
+                              } catch (e: Exception) {
+                                  Plan("", null, "ошибка")
+                              }
+                              main.post { act(plan, g) }
+                          }
+
+                          override fun onFailure(errorCode: Int) {
+                              main.post {
+                                  setStatus("скрин $errorCode")
+                                  later(g, 2000)
+                              }
+                          }
+                      }
+                  )
+              }
+
+              private fun later(g: Int, ms: Long) {
+                  main.postDelayed({ step(g) }, ms)
+              }
+
+              private fun analyze(res: AccessibilityService.ScreenshotResult): Plan {
+                  val hw = res.hardwareBuffer
+                  val hwBmp = Bitmap.wrapHardwareBuffer(hw, res.colorSpace)
+                  if (hwBmp == null) {
+                      hw.close()
+                      return Plan("", null, "нет скрина")
+                  }
+                  val bmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                  hwBmp.recycle()
+                  hw.close()
+                  val w = bmp.width
+                  val h = bmp.height
+                  val px = IntArray(w * h)
+                  bmp.getPixels(px, 0, w, 0, 0, w, h)
+                  bmp.recycle()
+
+                  val board = BoardReader.read(px, w, h) ?: return Plan("", null, "поле не найдено")
+                  val sig = board.signature()
+                  val sol = Solver.solve(board.regions, board.fixed) ?: return Plan(sig, null, "нет решения")
+
+                  val pts = ArrayList<Pair<Float, Float>>()
+                  for (r in 0 until board.n) {
+                      if (board.fixed[r] == sol[r]) continue // собака здесь уже стоит
+                      pts.add(Pair(board.cx[r][sol[r]].toFloat(), board.cy[r][sol[r]].toFloat()))
+                  }
+                  return Plan(sig, pts, "${board.n}×${board.n}")
+              }
+
+              private fun act(plan: Plan, g: Int) {
+                  if (!running || g != gen) return
+                  val pts = plan.points
+                  if (pts == null) {
+                      setStatus(plan.msg)
+                      later(g, 1500)
+                      return
+                  }
+                  val now = SystemClock.uptimeMillis()
+                  // то же самое поле уже решали недавно -> ждём смены уровня
+                  if (pts.isEmpty() || (plan.sig == lastSig && now - lastPlayAt < 10000L)) {
+                      setStatus("жду")
+                      later(g, 1500)
+                      return
+                  }
+                  lastSig = plan.sig
+                  lastPlayAt = now
+                  setStatus(plan.msg)
+                  tapAll(pts, 0, g) { later(g, pauseAfterLevel) }
+              }
+
+              // ---------- тапы ----------
+
+              private fun tapAll(pts: List<Pair<Float, Float>>, i: Int, g: Int, done: () -> Unit) {
+                  if (!running || g != gen || i >= pts.size) {
+                      done()
+                      return
+                  }
+                  tap(pts[i]) {
+                      main.postDelayed({
+                          tap(pts[i]) {
+                              main.postDelayed({ tapAll(pts, i + 1, g, done) }, gapBetweenCells)
+                          }
+                      }, gapBetweenTaps)
+                  }
+              }
+
+              private fun tap(p: Pair<Float, Float>, done: () -> Unit) {
+                  val path = Path().apply { moveTo(p.first, p.second) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, 40))
+                      .build()
+                  val ok = dispatchGesture(
+                      gesture,
+                      object : AccessibilityService.GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) {
+                              done()
+                          }
+
+                          override fun onCancelled(gestureDescription: GestureDescription?) {
+                              done()
+                          }
+                      },
+                      null
+                  )
+                  if (!ok) done()
+              }
+          }
+          EOF_DOGBOT
+          mkdir -p "$(dirname "app/src/main/java/com/example/dogbot/MainActivity.kt")"
+          cat > "app/src/main/java/com/example/dogbot/MainActivity.kt" <<'EOF_DOGBOT'
+          package com.example.dogbot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceSta
